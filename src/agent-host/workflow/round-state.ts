@@ -5,6 +5,11 @@ import { HostError, SESSION_CLOSING } from '../errors'
 import { stepOf } from './graph'
 import type { RoundRecord, TaskRecord, WaitingRecord } from './model'
 
+export function requeuedArrivals(round: RoundRecord, waiting: string[] = []): string[] {
+  const pending = round.merge?.lanes ?? round.localMergeLanes ?? []
+  return [...new Set([...waiting, round.lane, ...pending])]
+}
+
 export function samePick(a: StepPick | null, b: StepPick): boolean {
   return (
     a?.agentId === b.agentId &&

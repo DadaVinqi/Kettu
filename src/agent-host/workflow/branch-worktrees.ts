@@ -21,6 +21,26 @@ import type { LaneRecord, TaskRecord } from './model'
 const MAIN = 'main'
 const LOOKS_AT_ONCE = 4
 
+/** Snapshot the branch and its parent while the engine holds the task lock. */
+export function planLaneWorktree(
+  task: TaskRecord,
+  lane: LaneRecord,
+  stepId: string,
+  main: WorktreeRecord,
+) {
+  const parent = task.lanes.find((l) => l.id === lane.parent)
+  const n = task.lanes.filter((l) => l.id.startsWith(`${stepId}~`)).length
+  return {
+    kind: 'create' as const,
+    projectPath: task.projectPath,
+    laneId: lane.id,
+    branch: `${main.branch}-${stepId}${n > 1 ? `-${n}` : ''}`,
+    text: `${task.title} ${stepId}`,
+    laneBase: lane.base,
+    parentWorktree: structuredClone(parent?.worktree ?? main),
+  }
+}
+
 /** What became of a worktree that was to be removed. */
 export type BranchRemoval =
   | { removed: true; saved?: WorktreeSavedCommits[] }

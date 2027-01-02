@@ -813,9 +813,10 @@ function target(): HostBridgeAnswer {
 }
 
 describe('taking a step in again', () => {
-  it.each(['offline', 'failed'] as const)(
-    'merges both arrivals when a remote join moves here (%s)',
-    async (code) => {
+  it.each(['offline', 'failed', 'retrigger', 'reopen', 'skip'] as const)(
+    'merges both arrivals when a remote join moves here or is skipped (%s)',
+    async (action) => {
+      const code = action === 'offline' || action === 'reopen' ? 'offline' : 'failed'
       const h = await atJoin({
         workflow: flow({
           split: { arrows: [['Done', ['front', 'back']]] },
@@ -832,10 +833,19 @@ describe('taking a step in again', () => {
         merge: null,
       })
       expect(h.merges).toEqual([])
-      const local = code === 'failed' ? await h.again() : h
-      await local.engine.runLocal(local.view().id, 'join')
-      await local.settle()
-      expect(local.round('join')!.state).toBe('working')
+      const local = action === 'failed' ? await h.again() : h
+      const id = local.view().id
+      if (action === 'skip') {
+        await local.skip('join')
+        expect(local.view().status).toBe('done')
+      } else {
+        if (action === 'retrigger') await local.engine.retriggerStep(id, { stepId: 'join' })
+        if (action === 'reopen') await local.engine.reopenRound(id, local.round('join')!.id, null)
+        await local.settle()
+        await local.engine.runLocal(id, 'join')
+        await local.settle()
+        expect(local.round('join')!.state).toBe('working')
+      }
       expect(local.merges).toEqual(['task-front into /wt/main', 'task-back into /wt/main'])
     },
   )
@@ -1587,6 +1597,45 @@ describe('who is told that a task ended', () => {
 })
 
 describe("changing a finished step's outcome", () => {
+  it('counts a changed split only once after a merge conflict and retry', async () => {
+    let conflict = true
+    const h = await atJoin({
+      workflow: flow({
+        split: { arrows: [['Done', ['front', 'back']]] },
+        front: { arrows: [['Done', 'join']] },
+        back: { arrows: [['Done', 'join']] },
+        join: {
+          you: true,
+          arrows: [
+            ['Drop', '!dropped'],
+            ['Split', ['c', 'd']],
+          ],
+        },
+        c: { arrows: [['Done', '!done']] },
+        d: { arrows: [['Done', '!done']] },
+      }),
+      merge: () =>
+        conflict
+          ? { merged: false, conflicts: ['app.ts'], error: null }
+          : { merged: true, conflicts: [], error: null },
+    })
+    const id = h.view().id
+    await h.engine.answer(id, h.round('join')!.id, 'Drop', null)
+    await h.settle()
+    await h.change('join', 'Split')
+    expect(h.round('join')!.state).toBe('stuck')
+    await h.engine.retry(id, 'join', null)
+    expect(h.round('c')).toBeUndefined()
+    conflict = false
+    h.merging.clear()
+    h.conflicts.clear()
+    await h.engine.retry(id, 'join', null)
+    await h.settle()
+    expect(h.states()).toMatchObject({ join: 'done', c: 'running', d: 'running' })
+    expect(h.record().arrows['join/Drop']).toBeUndefined()
+    expect(h.record().arrows['join/Split']).toBe(1)
+  })
+
   it('sends back past the limit in the words of the user', async () => {
     const h = await open({ workflow: LINE })
     await h.start()

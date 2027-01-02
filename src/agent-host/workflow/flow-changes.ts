@@ -34,7 +34,13 @@ import type {
   TaskRecord,
   WaitingRecord,
 } from './model'
-import { hasHandedIn, holdWaitingEntriesAtStart, owesPicks, unblockWaiting } from './round-state'
+import {
+  hasHandedIn,
+  holdWaitingEntriesAtStart,
+  owesPicks,
+  requeuedArrivals,
+  unblockWaiting,
+} from './round-state'
 import { laneOf, LIVE, summaryOf, WORKING } from './views'
 import {
   abortWorktreeMerge,
@@ -196,9 +202,7 @@ export class FlowChanges {
       task.waiting.push({
         stepId: step.id,
         since: this.host.now(),
-        arrivals: [
-          ...new Set([live.lane, ...(live.merge?.lanes ?? []), ...(waiting?.arrivals ?? [])]),
-        ],
+        arrivals: requeuedArrivals(live, waiting?.arrivals),
         sentBack: live.sentBack,
         retryNote: live.retryNote,
         ...(live.userInput ? { userInput: structuredClone(live.userInput) } : {}),

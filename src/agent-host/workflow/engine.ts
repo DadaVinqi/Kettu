@@ -111,7 +111,7 @@ import {
   UNANSWERED,
   type PendingSessionRequest,
 } from './ask-user'
-import { BranchWorktrees, type TaskWorktreeRemoval } from './branch-worktrees'
+import { BranchWorktrees, planLaneWorktree, type TaskWorktreeRemoval } from './branch-worktrees'
 import {
   activeElapsedMs as taskActiveElapsedMs,
   extendTrippedBreakerCaps,
@@ -243,6 +243,7 @@ import {
   isReportStuck,
   isTransientBusyError,
   refusedBefore,
+  requeuedArrivals,
   roundInboxSessionIds,
   samePick,
   unblockWaiting,
@@ -839,11 +840,6 @@ async function pathExists(file: string): Promise<boolean> {
   } catch {
     return false
   }
-}
-
-function requeuedArrivals(round: RoundRecord, waiting: string[] = []): string[] {
-  const pending = round.merge?.lanes ?? round.localMergeLanes ?? []
-  return [...new Set([...waiting, round.lane, ...pending])]
 }
 
 export class TaskEngine implements TaskSessionHooks {
@@ -3545,6 +3541,21 @@ export class TaskEngine implements TaskSessionHooks {
     return listed.join(', ')
   }
 
+  private async createLaneWorktree(
+    plan: ReturnType<typeof planLaneWorktree>,
+  ): Promise<WorktreeRecord> {
+    const { parentWorktree, laneBase, projectPath, branch, text } = plan
+    const multi = isMultiRepoWorktree(parentWorktree)
+    const base = multi || laneBase === null ? await this.laneBaseForSplit(parentWorktree) : laneBase
+    if (!base) throw new Error(t('tasks.noCommit'))
+    return this.deps.worktrees!.create(projectPath, {
+      base,
+      branch,
+      text,
+      ...(multi ? { repositories: parentWorktree.repositories.map((entry) => entry.repo) } : {}),
+    })
+  }
+
   /** Makes a parallel branch's worktree when its first step starts, re-checking launch state under the lock. */
   private async prepareLaneForLaunch(
     taskId: string,
@@ -3581,15 +3592,7 @@ export class TaskEngine implements TaskSessionHooks {
       ():
         | { kind: 'abort' }
         | { kind: 'ready'; prepared: boolean }
-        | {
-            kind: 'create'
-            projectPath: string
-            laneId: string
-            branch: string
-            text: string
-            laneBase: string | null
-            parentWorktree: WorktreeRecord | null
-          } => {
+        | ReturnType<typeof planLaneWorktree> => {
         if (!this.isStartingRound(taskId, roundId, task, round)) {
           this.pauseStartingRoundOnBreaker(task, round)
           return { kind: 'abort' }
@@ -3606,49 +3609,14 @@ export class TaskEngine implements TaskSessionHooks {
         if (lane.worktree || !main.worktree || !this.deps.worktrees) {
           return { kind: 'ready', prepared: false }
         }
-        const parent = task.lanes.find((l) => l.id === lane.parent) ?? main
-        const n = task.lanes.filter((l) => l.id.startsWith(`${round.stepId}~`)).length
-        const branch = `${main.worktree.branch}-${round.stepId}${n > 1 ? `-${n}` : ''}`
-        const text = `${task.title} ${round.stepId}`
-        return {
-          kind: 'create',
-          projectPath: task.projectPath,
-          laneId: lane.id,
-          branch,
-          text,
-          laneBase: lane.base,
-          parentWorktree: parent.worktree ? structuredClone(parent.worktree) : null,
-        }
+        return planLaneWorktree(task, lane, round.stepId, main.worktree)
       },
     )
     if (plan.kind === 'abort') return { ok: false }
     if (plan.kind === 'ready') return { ok: true, prepared: plan.prepared, created: null }
 
     const worktrees = this.deps.worktrees!
-    let createdWorktree: WorktreeRecord
-    if (isMultiRepoWorktree(plan.parentWorktree)) {
-      for (const entry of plan.parentWorktree.repositories) {
-        const head = await this.deps.git.head(entry.path)
-        if (!head) throw new Error(t('tasks.noCommit'))
-      }
-      const base = plan.parentWorktree.branch.trim()
-      if (!base) throw new Error(t('tasks.noCommit'))
-      createdWorktree = await worktrees.create(plan.projectPath, {
-        base,
-        branch: plan.branch,
-        repositories: plan.parentWorktree.repositories.map((entry) => entry.repo),
-        text: plan.text,
-      })
-    } else {
-      const base =
-        plan.laneBase ?? (await this.deps.git.head(plan.parentWorktree?.path ?? plan.projectPath))
-      if (!base) throw new Error(t('tasks.noCommit'))
-      createdWorktree = await worktrees.create(plan.projectPath, {
-        base,
-        branch: plan.branch,
-        text: plan.text,
-      })
-    }
+    const createdWorktree = await this.createLaneWorktree(plan)
 
     const attached = await this.locked((): LaneRecord | null => {
       if (!this.isStartingRound(taskId, roundId, task, round)) {
@@ -6578,7 +6546,28 @@ export class TaskEngine implements TaskSessionHooks {
       this.dropEnding(task, round)
       // A person's join has no session to merge its branches before the split takes its base.
       if (step.by === 'you' && round.merge?.lanes.length && outcome.to.length > 1) {
-        const into = laneOf(task, round.lane)?.worktree
+        const lane = laneOf(task, round.lane)
+        if (!lane?.worktree && round.merge.lanes.some((id) => laneOf(task, id)?.worktree)) {
+          const main = laneOf(task, MAIN)?.worktree
+          try {
+            if (!lane || !main || !this.deps.worktrees) {
+              throw new Error('No worktree is available for the pending branches.')
+            }
+            lane.worktree = await this.createLaneWorktree(
+              planLaneWorktree(task, lane, step.id, main),
+            )
+          } catch (error) {
+            this.stick(
+              round,
+              'merge_failed',
+              error instanceof Error ? error.message : String(error),
+            )
+            this.save(task)
+            return { kind: 'stuck' }
+          }
+          this.save(task)
+        }
+        const into = lane?.worktree
         const signal = this.closeController.signal
         const pending = into && (await worktreeMergeState(this.deps.git, into, signal))
         if (pending?.merging) {
@@ -6644,7 +6633,7 @@ export class TaskEngine implements TaskSessionHooks {
   /** Cuts a parallel branch from the lane for each target, which starts there. */
   private async split(task: TaskRecord, laneId: string, targets: string[]): Promise<void> {
     const parent = task.lanes.find((l) => l.id === laneId)!
-    const base = parent.worktree ? await this.laneBaseForSplit(parent.worktree) : null
+    const base = parent.worktree ? await this.laneBaseForSplit(parent.worktree) : parent.base
     for (const target of targets) {
       const id = `${target}~${task.lanes.length}`
       task.lanes.push({
@@ -7434,12 +7423,7 @@ export class TaskEngine implements TaskSessionHooks {
       } else if (waitingArrivals.length > 0) {
         reuseArrivals.push(...waitingArrivals)
       } else if (prevRound && isReusableLane(prevRound.lane)) {
-        reuseArrivals.push(prevRound.lane)
-        for (const mergeLane of prevRound.merge?.lanes ?? []) {
-          if (isReusableLane(mergeLane) && !reuseArrivals.includes(mergeLane)) {
-            reuseArrivals.push(mergeLane)
-          }
-        }
+        reuseArrivals.push(...requeuedArrivals(prevRound).filter(isReusableLane))
       } else {
         reuseArrivals.push(MAIN)
       }
@@ -7612,8 +7596,9 @@ export class TaskEngine implements TaskSessionHooks {
       this.interruptedRemoteOnBoot.delete(round.id)
       this.resolveRoundFailedInbox(round, 'Retried', 'Step retried')
       if (reason === 'merge_failed' && stepOf(task.workflow, stepId)?.by === 'you') {
-        round.state = 'person'
-        round.endedAt = null
+        // changeOutcome already counted the new arrow on a finished round.
+        round.state = round.changed ? 'done' : 'person'
+        if (!round.changed) round.endedAt = null
         await this.follow(task, round)
       } else if (reason === 'send_back_limit') {
         const step = stepOf(task.workflow, stepId)!
@@ -8088,15 +8073,9 @@ export class TaskEngine implements TaskSessionHooks {
         return this.view(task)
       }
       // 已 stopped/done 但任务仍在运行且该步需重跑：停止该步下游并原车道重排一轮。
-      const arrivals: string[] = [round.lane]
-      for (const mergeLane of round.merge?.lanes ?? []) {
-        if (
-          task.lanes.some((l) => l.id === mergeLane && (l.id === MAIN || l.state === 'open')) &&
-          !arrivals.includes(mergeLane)
-        ) {
-          arrivals.push(mergeLane)
-        }
-      }
+      const arrivals = requeuedArrivals(round).filter(
+        (id) => id === round.lane || id === MAIN || laneOf(task, id)?.state === 'open',
+      )
       this.stopFrom(task, round.stepId, round.id, arrivals)
       putBack(task, round.stepId)
       round.state = 'stopped'

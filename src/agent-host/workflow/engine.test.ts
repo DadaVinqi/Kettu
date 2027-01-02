@@ -8043,22 +8043,36 @@ steps:
     h.engine.close()
   })
 
-  it.each([false, true])(
-    'merges a human join before splitting again (conflict: %s)',
-    async (conflict) => {
+  it.each(['clean', 'conflict', 'nested', 'nested retry'])(
+    'merges a human join before splitting again (%s)',
+    async (scenario) => {
+      const conflict = scenario === 'conflict'
+      const nested = scenario.startsWith('nested')
+      let failCreation = false
       const git = makeGitRepoFixture('kettu-wf-join-split-')
-      const workflow = HUMAN_JOIN_FORWARD.replace('to: finish', 'to: [c, d]').replace(
+      let workflow = HUMAN_JOIN_FORWARD.replace('to: finish', 'to: [c, d]').replace(
         '  - id: finish',
         `  - { id: c, name: C, prompt: Do C, outcomes: [{ name: Done, to: finish }] }
   - { id: d, name: D, prompt: Do D, outcomes: [{ name: Done, to: finish }] }
   - id: finish`,
       )
+      if (nested) {
+        workflow = workflow.replace(
+          'to: [a, b]',
+          `to: [x, y]
+  - { id: x, name: X, by: you, prompt: Plan, outcomes: [{ name: Done, to: [a, b] }, { name: Drop, end: dropped }] }
+  - { id: y, name: Y, by: you, prompt: Review, outcomes: [{ name: Done, to: finish }, { name: Drop, end: dropped }] }`,
+        )
+      }
       const h = await harness({
         projectPath: git.repo,
         workflows: { workflow },
         useRealDefault: true,
         git: git.realGit,
-        createWorktree: git.createWorktree,
+        createWorktree: async (...args) => {
+          if (failCreation) throw new Error('Cannot create worktree')
+          return git.createWorktree(...args)
+        },
         removeWorktree: git.removeWorktree,
       })
       const { id } = await h.start('workflow')
@@ -8066,13 +8080,30 @@ steps:
       const folder = (step: string) => h.created.find((s) => s.task.stepId === step)!.worktree!.path
       const report = (step: string) => h.engine.report(h.sessionOf(id, step), done)
       await waitFor(() => round('split')?.state === 'working')
+      if (nested) git.commitFile(folder('split'), 'base.txt', 'base', 'outer branch')
       await report('split')
+      if (nested) {
+        await h.engine.answer(id, round('x')!.id, 'Done', null)
+        await h.engine.answer(id, round('y')!.id, 'Done', null)
+      }
       await waitFor(() => round('a')?.state === 'working' && round('b')?.state === 'working')
+      if (nested) expect(readFileSync(path.join(folder('a'), 'base.txt'), 'utf8')).toBe('base')
       git.commitFile(folder('a'), 'a.txt', 'A', 'first branch')
       git.commitFile(folder('b'), conflict ? 'a.txt' : 'b.txt', 'B', 'second branch')
       await report('a')
       await report('b')
+      failCreation = scenario === 'nested retry'
       await h.engine.answer(id, round('gate')!.id, 'Continue', null)
+      if (failCreation) {
+        expect(round('gate')?.stuck).toMatchObject({
+          reason: 'merge_failed',
+          detail: 'Cannot create worktree',
+        })
+        expect(round('gate')?.merge?.branches).toHaveLength(2)
+        expect(round('c')).toBeUndefined()
+        failCreation = false
+        await h.engine.retry(id, 'gate', null)
+      }
       if (conflict) {
         expect(h.engine.get(id).needs).toContainEqual(
           expect.objectContaining({
@@ -8089,6 +8120,7 @@ steps:
         await h.engine.retry(id, 'gate', null)
       }
       await waitFor(() => round('c')?.state === 'working' && round('d')?.state === 'working')
+      if (nested) expect(existsSync(path.join(folder('split'), 'a.txt'))).toBe(false)
       for (const step of ['c', 'd', 'finish']) {
         await waitFor(() => round(step)?.state === 'working')
         expect(readFileSync(path.join(folder(step), 'a.txt'), 'utf8')).toBe(conflict ? 'AB' : 'A')
